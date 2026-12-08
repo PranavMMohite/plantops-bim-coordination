@@ -419,9 +419,14 @@ async def read_document(request: Request) -> str:
         raise HTTPException(status_code=400, detail="Document must be UTF-8 encoded")
 
 
+@app.get("/")
+def read_index():
+    return FileResponse("index.html")
+
 @app.get("/app.js")
 def get_app_js():
     return FileResponse("app.js", media_type="application/javascript")
+
 
 
 @app.get("/api/plant")
