@@ -4,9 +4,8 @@
 > *(Note: Hosted on Render free tier — please allow ~30 seconds for initial server wake-up on first visit.)*
 
 
-[![Python](https://shields.io)](https://python.org)
-[![FastAPI](https://shields.io)](https://tiangolo.com)
-[![Three.js](https://shields.io)](https://threejs.org)
+**Tech Stack:** `Python 3.10+` · `FastAPI` · `Three.js (WebGL)` · `NetworkX` · `NumPy` · `Tailwind CSS`
+
 
 **PlantOps** is a browser-based Digital Engineering prototype built to streamline multidisciplinary 3D spatial coordination, automated engineering specification validation, and downstream process-line impact analysis.
 
@@ -47,7 +46,7 @@ In large-scale industrial and EPC (Engineering, Procurement, and Construction) w
 ## Local Setup & Execution
 
 ```bash
-git clone https://github.com
+git clone https://github.com/PranavMMohite/plantops-bim-coordination
 cd plantops-bim-coordination
 
 # Create and activate virtual environment
