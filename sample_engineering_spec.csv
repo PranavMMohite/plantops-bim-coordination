@@ -1,0 +1,5 @@
+TANK-101 | Material: Carbon Steel | Pressure: 10 bar | Status: IFC
+PUMP-102 | Material: SS316 Stainless Steel | Pressure: 16 bar | Status: IFC
+PIPE-201 | Material: Carbon Steel | Pressure: 16 bar | Status: IFC
+VALVE-203 | Material: SS316 Stainless Steel | Pressure: 16 bar | Status: IFC
+BEAM-104 | Material: ASTM A36 Steel | Pressure: 0 bar | Status: IFC

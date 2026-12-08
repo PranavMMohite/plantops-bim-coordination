@@ -1,22 +1,23 @@
+import copy
 import csv
-import io
+import hashlib
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 import networkx as nx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from starlette.datastructures import UploadFile
+
+from ifc_adapter import parse_ifc_bytes
 
 
 app = FastAPI(
-    title="BIM Coordination, QA/QC Validator & Engineering Copilot",
-    description="Mock multidisciplinary plant model, spatial checks, and engineering document validation.",
-    version="1.0.0",
+    title="PlantOps | BIM Coordination, QA/QC Validator & Engineering Copilot",
+    description="OpenBIM (.ifc) multidisciplinary plant coordination, spatial clash detection, and engineering spec validation.",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -27,7 +28,7 @@ app.add_middleware(
 )
 
 
-ASSETS: list[dict[str, Any]] = [
+DEFAULT_ASSETS: list[dict[str, Any]] = [
     {
         "id": "TANK-101",
         "name": "Feedwater Storage Tank",
@@ -180,9 +181,7 @@ ASSETS: list[dict[str, Any]] = [
     },
 ]
 
-ASSET_BY_ID = {asset["id"]: asset for asset in ASSETS}
-
-ENGINEERING_SPECS: dict[str, dict[str, Any]] = {
+DEFAULT_SPECS: dict[str, dict[str, Any]] = {
     "PUMP-102": {
         "material": "SS316 Stainless Steel",
         "pressure_rating_bar": 16,
@@ -191,7 +190,19 @@ ENGINEERING_SPECS: dict[str, dict[str, Any]] = {
     }
 }
 
+MODEL_STATE: dict[str, Any] = {
+    "model_name": "Default Demo Plant",
+    "schema": "Internal-JSON",
+    "hash": "default-demo",
+    "assets": copy.deepcopy(DEFAULT_ASSETS),
+    "asset_by_id": {a["id"]: a for a in copy.deepcopy(DEFAULT_ASSETS)},
+    "specs": copy.deepcopy(DEFAULT_SPECS),
+}
+
+IFC_CACHE: dict[str, dict[str, Any]] = {}
+
 MAX_DOCUMENT_BYTES = 2 * 1024 * 1024
+MAX_IFC_BYTES = 50 * 1024 * 1024
 TAG_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b", re.IGNORECASE)
 SPEC_PATTERN = re.compile(
     r"\b(material|pressure_rating_bar|rev_status|vendor)\b\s*[:=]\s*([^,;\r\n]+)",
@@ -204,17 +215,33 @@ class CopilotRequest(BaseModel):
     question: str = Field(min_length=1)
 
 
+def set_active_model(
+    model_name: str,
+    schema: str,
+    model_hash: str,
+    assets: list[dict[str, Any]],
+    specs: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    MODEL_STATE["model_name"] = model_name
+    MODEL_STATE["schema"] = schema
+    MODEL_STATE["hash"] = model_hash
+    MODEL_STATE["assets"] = assets
+    MODEL_STATE["asset_by_id"] = {a["id"]: a for a in assets}
+    MODEL_STATE["specs"] = specs or {}
+
+
 def get_asset(asset_id: str) -> dict[str, Any]:
-    asset = ASSET_BY_ID.get(asset_id.upper())
+    asset = MODEL_STATE["asset_by_id"].get(asset_id.upper())
     if asset is None:
         raise HTTPException(status_code=404, detail=f"Unknown BIM asset: {asset_id}")
     return asset
 
 
 def detect_clashes() -> list[dict[str, Any]]:
+    assets = MODEL_STATE["assets"]
     clashes = []
-    for index, first in enumerate(ASSETS):
-        for second in ASSETS[index + 1 :]:
+    for index, first in enumerate(assets):
+        for second in assets[index + 1 :]:
             if first["discipline"] == second["discipline"]:
                 continue
             overlaps = [
@@ -222,7 +249,7 @@ def detect_clashes() -> list[dict[str, Any]]:
                 - abs(first["position"][axis] - second["position"][axis])
                 for axis in range(3)
             ]
-            if all(overlap > 0 for overlap in overlaps):
+            if all(overlap > 0.01 for overlap in overlaps):
                 overlap_volume = overlaps[0] * overlaps[1] * overlaps[2]
                 smaller_volume = min(
                     first["size"][0] * first["size"][1] * first["size"][2],
@@ -237,7 +264,7 @@ def detect_clashes() -> list[dict[str, Any]]:
                         ],
                         "disciplines": [first["discipline"], second["discipline"]],
                         "severity": "High"
-                        if overlap_volume / smaller_volume >= 0.2
+                        if overlap_volume / max(smaller_volume, 1e-6) >= 0.15
                         else "Medium",
                         "overlap_dimensions": [round(value, 3) for value in overlaps],
                     }
@@ -246,11 +273,17 @@ def detect_clashes() -> list[dict[str, Any]]:
 
 
 def validate_asset_metadata() -> list[dict[str, Any]]:
+    assets = MODEL_STATE["assets"]
+    asset_by_id = MODEL_STATE["asset_by_id"]
+    specs = MODEL_STATE["specs"]
     issues = []
-    for asset in ASSETS:
+
+    for asset in assets:
         asset_id = asset["id"]
         metadata = asset["bim_metadata"]
-        specification = ENGINEERING_SPECS.get(asset_id, {})
+        specification = specs.get(asset_id, {})
+
+        # 1. Baseline engineering spec check
         for field, expected_value in specification.items():
             actual_value = metadata.get(field)
             if actual_value != expected_value:
@@ -263,6 +296,8 @@ def validate_asset_metadata() -> list[dict[str, Any]]:
                         "spec_value": expected_value,
                     }
                 )
+
+        # 2. Mandatory IFC revision status check
         if not str(metadata.get("rev_status") or "").strip():
             issues.append(
                 {
@@ -270,23 +305,57 @@ def validate_asset_metadata() -> list[dict[str, Any]]:
                     "field": "rev_status",
                     "issue": "missing_revision_tag",
                     "model_value": metadata.get("rev_status"),
-                    "spec_value": specification.get("rev_status"),
+                    "spec_value": specification.get("rev_status") or "IFC",
                 }
             )
+
+        # 3. Missing material on Piping/Mechanical components
+        if asset["discipline"] in {"Piping", "Mechanical"} and str(metadata.get("material") or "").lower() in {"", "none", "unspecified"}:
+            issues.append(
+                {
+                    "asset_id": asset_id,
+                    "field": "material",
+                    "issue": "metadata_mismatch",
+                    "model_value": "Unspecified",
+                    "spec_value": "Valid ASTM/ASME Material Grade",
+                }
+            )
+
+        # 4. Connected downstream pressure rating check (EPC piping rule)
+        up_pressure = metadata.get("pressure_rating_bar")
+        if isinstance(up_pressure, (int, float)) and asset["type"] in {"pump", "pipe"}:
+            for down_id in asset.get("connected_to", []):
+                down_asset = asset_by_id.get(down_id)
+                if not down_asset or down_asset["type"] == "valve":
+                    continue
+                down_pressure = down_asset["bim_metadata"].get("pressure_rating_bar")
+                if isinstance(down_pressure, (int, float)) and down_pressure < up_pressure:
+                    issues.append(
+                        {
+                            "asset_id": down_id,
+                            "field": "pressure_rating_bar",
+                            "issue": "metadata_mismatch",
+                            "model_value": f"{down_pressure} bar",
+                            "spec_value": f">= {up_pressure} bar (from {asset_id})",
+                        }
+                    )
+
     return issues
 
 
 def build_dependency_graph() -> nx.DiGraph:
     graph = nx.DiGraph()
-    graph.add_nodes_from(ASSET_BY_ID)
-    for asset in ASSETS:
+    graph.add_nodes_from(MODEL_STATE["asset_by_id"])
+    for asset in MODEL_STATE["assets"]:
         for downstream_id in asset["connected_to"]:
-            graph.add_edge(asset["id"], downstream_id)
+            if downstream_id in MODEL_STATE["asset_by_id"]:
+                graph.add_edge(asset["id"], downstream_id)
     return graph
 
 
 def parse_document_text(text: str) -> dict[str, dict[str, Any]]:
     extracted: dict[str, dict[str, Any]] = {}
+    asset_by_id = MODEL_STATE["asset_by_id"]
 
     def add_specs(asset_id: str, values: dict[str, Any]) -> None:
         entry = extracted.setdefault(asset_id.upper(), {})
@@ -301,17 +370,24 @@ def parse_document_text(text: str) -> dict[str, dict[str, Any]]:
         if first_cell in {"ASSET_ID", "EQUIPMENT_TAG", "TAG", "ID"}:
             headers = [cell.lower() for cell in cells]
             for data_row in rows:
-                if data_row and data_row[0].strip().upper() in ASSET_BY_ID:
-                    add_specs(
-                        data_row[0].strip(),
-                        {
-                            headers[index]: value.strip()
-                            for index, value in enumerate(data_row[1:], start=1)
-                            if index < len(headers)
-                            and headers[index]
-                            in {"material", "pressure_rating_bar", "rev_status", "vendor"}
-                        },
-                    )
+                if data_row and data_row[0].strip().upper() in asset_by_id:
+                    row_dict: dict[str, Any] = {}
+                    for index, value in enumerate(data_row[1:], start=1):
+                        if index < len(headers) and headers[index] in {
+                            "material",
+                            "pressure_rating_bar",
+                            "rev_status",
+                            "vendor",
+                        }:
+                            cleaned: Any = value.strip()
+                            if headers[index] == "pressure_rating_bar":
+                                try:
+                                    num = float(cleaned)
+                                    cleaned = int(num) if num.is_integer() else num
+                                except ValueError:
+                                    pass
+                            row_dict[headers[index]] = cleaned
+                    add_specs(data_row[0].strip(), row_dict)
             break
         tags = TAG_PATTERN.findall(" ".join(cells))
         if not tags:
@@ -330,9 +406,8 @@ def parse_document_text(text: str) -> dict[str, dict[str, Any]]:
             normalized_value: Any = value.strip()
             if normalized_key == "pressure_rating_bar":
                 try:
-                    normalized_value = float(normalized_value)
-                    if normalized_value.is_integer():
-                        normalized_value = int(normalized_value)
+                    num = float(normalized_value)
+                    normalized_value = int(num) if num.is_integer() else num
                 except ValueError:
                     pass
             values[normalized_key] = normalized_value
@@ -344,8 +419,9 @@ def validate_extracted_specs(
     extracted: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     results = []
+    asset_by_id = MODEL_STATE["asset_by_id"]
     for asset_id, specs in extracted.items():
-        asset = ASSET_BY_ID.get(asset_id)
+        asset = asset_by_id.get(asset_id)
         if asset is None:
             results.append(
                 {
@@ -423,15 +499,75 @@ async def read_document(request: Request) -> str:
 def read_index():
     return FileResponse("index.html")
 
+
 @app.get("/app.js")
 def get_app_js():
     return FileResponse("app.js", media_type="application/javascript")
 
 
+@app.post("/api/upload-ifc")
+async def upload_ifc(file: UploadFile = File(...)) -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".ifc"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .ifc BIM file.")
+
+    raw_bytes = await file.read(MAX_IFC_BYTES + 1)
+    if len(raw_bytes) > MAX_IFC_BYTES:
+        raise HTTPException(status_code=413, detail="IFC file exceeds the 50 MB limit.")
+
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    if file_hash in IFC_CACHE:
+        parsed = IFC_CACHE[file_hash]
+        cached = True
+    else:
+        try:
+            parsed = parse_ifc_bytes(raw_bytes)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to parse IFC geometry/metadata: {exc}")
+        if not parsed["assets"]:
+            raise HTTPException(
+                status_code=422,
+                detail="No supported Piping, Mechanical, or Structural elements were found in this IFC file.",
+            )
+        IFC_CACHE[file_hash] = parsed
+        cached = False
+
+    set_active_model(
+        model_name=file.filename,
+        schema=parsed["schema"],
+        model_hash=file_hash,
+        assets=copy.deepcopy(parsed["assets"]),
+    )
+    return {
+        "status": "loaded",
+        "cached": cached,
+        "model_name": file.filename,
+        "schema": parsed["schema"],
+        "hash": file_hash,
+        "unit_scale_to_m": parsed["unit_scale_to_m"],
+        "element_count": len(parsed["assets"]),
+    }
+
+
+@app.post("/api/reset-model")
+def reset_model() -> dict[str, Any]:
+    set_active_model(
+        model_name="Default Demo Plant",
+        schema="Internal-JSON",
+        model_hash="default-demo",
+        assets=copy.deepcopy(DEFAULT_ASSETS),
+        specs=copy.deepcopy(DEFAULT_SPECS),
+    )
+    return {"status": "reset", "model_name": MODEL_STATE["model_name"]}
+
 
 @app.get("/api/plant")
 def get_plant() -> dict[str, Any]:
-    return {"count": len(ASSETS), "elements": ASSETS}
+    return {
+        "model_name": MODEL_STATE["model_name"],
+        "schema": MODEL_STATE["schema"],
+        "count": len(MODEL_STATE["assets"]),
+        "elements": MODEL_STATE["assets"],
+    }
 
 
 @app.get("/api/clashes")
@@ -446,7 +582,7 @@ def get_qa_check() -> dict[str, Any]:
     return {
         "status": "issues_found" if issues else "passed",
         "issue_count": len(issues),
-        "checked_assets": len(ASSETS),
+        "checked_assets": len(MODEL_STATE["assets"]),
         "issues": issues,
     }
 
@@ -462,7 +598,7 @@ def get_downstream(asset_id: str) -> dict[str, Any]:
     return {
         "asset_id": asset["id"],
         "impacted_count": len(ordered_ids),
-        "downstream": [ASSET_BY_ID[node] for node in ordered_ids],
+        "downstream": [MODEL_STATE["asset_by_id"][node] for node in ordered_ids],
     }
 
 
