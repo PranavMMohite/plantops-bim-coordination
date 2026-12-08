@@ -1,6 +1,6 @@
 # PlantOps — 3D BIM Coordination & Engineering QA/QC Platform
 
-> **Live Interactive Demo:** **[https://onrender.com](https://onrender.com)**  
+> **Live Interactive Demo:** **https://plantops-bim-coordination.onrender.com/**  
 > *(Note: Hosted on Render free tier — please allow ~30 seconds for initial server wake-up on first visit.)*
 
 
