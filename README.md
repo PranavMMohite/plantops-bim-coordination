@@ -6,6 +6,7 @@
 
 **Tech Stack:** `Python 3.10+` · `FastAPI` · `Three.js (WebGL)` · `NetworkX` · `NumPy` · `Tailwind CSS`
 
+![PlantOps 3D BIM Coordination Viewport](preview.png)
 
 **PlantOps** is a browser-based Digital Engineering prototype built to streamline multidisciplinary 3D spatial coordination, automated engineering specification validation, and downstream process-line impact analysis.
 
