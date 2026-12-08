@@ -1070,15 +1070,7 @@
               select.appendChild(option);
             }
           }
-          document.querySelector("#isolation-asset").addEventListener("change", event => {
-            const asset = state.assetById.get(event.target.value);
-            if (asset) selectAsset(asset.id);
-          });
-          document.querySelector("#copilot-asset").addEventListener("change", event => {
-            state.selectedId = event.target.value || null;
-            document.querySelector("#hud-asset").textContent = state.selectedId || "—";
-            applyColors();
-          });
+          
         }
 
         async function initialize() {
@@ -1117,7 +1109,45 @@
             notify(error.message, true);
           }
         }
+         async function reloadSceneData() {
+          for (const root of state.rootById.values()) {
+            state.scene.remove(root);
+          }
+          document.querySelector("#labels").replaceChildren();
+          state.rootById.clear();
+          state.labelById.clear();
+          state.pickMeshes = [];
+          state.selectedId = null;
+          state.highlightMode = null;
+          state.highlightedIds.clear();
+          state.downstreamAssets = [];
 
+          const [plant, clashes, qa] = await Promise.all([
+            api("/api/plant"),
+            api("/api/clashes"),
+            api("/api/qa-check")
+          ]);
+          state.assets = plant.elements;
+          state.assetById = new Map(state.assets.map(asset => [asset.id, asset]));
+          state.clashes = clashes.clashes;
+          state.qaIssues = qa.issues;
+
+          for (const asset of state.assets) createAssembly(asset);
+          frameModel();
+          makeClashOverlay();
+          buildAssetSelectors();
+          renderAssetList();
+          renderCounts();
+          renderIssues();
+          applyColors();
+
+          document.querySelector("#inspector-asset-tag").textContent = "—";
+          document.querySelector("#selected-inspector").innerHTML =
+            '<p class="py-4 text-center text-[9px] text-slate-600">Select an asset in the model or model browser to inspect BIM metadata.</p>';
+          document.querySelector("#model-caption").textContent =
+            `${plant.model_name} (${plant.schema}) · ${plant.count} components · ${clashes.count} clash${clashes.count === 1 ? "" : "es"} · ${qa.issue_count} QA/QC issue${qa.issue_count === 1 ? "" : "s"}`;
+          updateCameraHud();
+        }
         document.querySelectorAll(".tab-button").forEach(button => {
           button.addEventListener("click", () => setActiveTab(button.dataset.tab));
           button.addEventListener("keydown", event => {
@@ -1161,6 +1191,40 @@
   state.highlightedIds.clear();
   applyColors();
 });
-
+document.querySelector("#isolation-asset").addEventListener("change", event => {
+            const asset = state.assetById.get(event.target.value);
+            if (asset) selectAsset(asset.id);
+          });
+          document.querySelector("#copilot-asset").addEventListener("change", event => {
+            state.selectedId = event.target.value || null;
+            document.querySelector("#hud-asset").textContent = state.selectedId || "—";
+            applyColors();
+          });
+          document.querySelector("#ifc-upload-input")?.addEventListener("change", async event => {
+          const file = event.target.files[0];
+          if (!file) return;
+          const form = new FormData();
+          form.append("file", file);
+          notify(`Parsing ${file.name}…`);
+          try {
+            const res = await api("/api/upload-ifc", { method: "POST", body: form });
+            await reloadSceneData();
+            notify(`Loaded ${res.model_name} (${res.element_count} BIM elements${res.cached ? ", cached" : ""}).`);
+          } catch (error) {
+            showError("IFC upload failed", error);
+          } finally {
+            event.target.value = "";
+          }
+        });
+        document.querySelector("#reset-demo-model")?.addEventListener("click", async () => {
+          try {
+            await api("/api/reset-model", { method: "POST" });
+            await reloadSceneData();
+            notify("Restored default demo plant.");
+          } catch (error) {
+            showError("Reset failed", error);
+          }
+        });
+          
         initialize();
       })();
