@@ -1381,12 +1381,10 @@
             renderAssetList();
             renderCounts();
             renderIssues();
-            state.highlightMode = "overview";
-            state.highlightedIds = new Set([
-              ...state.clashes.flatMap(item => item.asset_ids),
-              ...state.qaIssues.map(item => item.asset_id)
-            ]);
+                        state.highlightMode = null;
+            state.highlightedIds.clear();
             applyColors();
+
             document.querySelector("#model-caption").textContent = `${plant.count} components · ${clashes.count} clash${clashes.count === 1 ? "" : "es"} · ${qa.issue_count} QA/QC issue${qa.issue_count === 1 ? "" : "s"}`;
             setConnection(true, "API connected");
             updateCameraHud();
